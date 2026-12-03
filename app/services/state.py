@@ -82,6 +82,38 @@ class IntegrationStateManager:
                     f"integration_state.{integration_id}.{action_id}.{source_id}"
                 )
 
+    async def expire_state(self, integration_id: str, action_id: str, *, ttl_seconds: int, source_id: str = "no-source") -> bool:
+        """Set a new TTL on an existing key. Returns False when the key is gone."""
+        if _skip_on_ephemeral_run("expire_state", integration_id, action_id):
+            return False
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                updated = await self.db_client.expire(
+                    f"integration_state.{integration_id}.{action_id}.{source_id}", ttl_seconds
+                )
+        return bool(updated)
+
+    async def add_to_set(
+        self, integration_id: str, action_id: str, members, *, ttl_seconds: int, source_id: str = "no-source"
+    ):
+        """Add members to a Redis set and (re)start its TTL, in one transaction."""
+        members = list(members)
+        if not members or _skip_on_ephemeral_run("add_to_set", integration_id, action_id):
+            return
+        key = f"integration_state.{integration_id}.{action_id}.{source_id}"
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                pipe = self.db_client.pipeline(transaction=True)
+                pipe.sadd(key, *members)
+                pipe.expire(key, ttl_seconds)
+                await pipe.execute()
+
+    async def get_set_members(self, integration_id: str, action_id: str, source_id: str = "no-source") -> set:
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                members = await self.db_client.smembers(f"integration_state.{integration_id}.{action_id}.{source_id}")
+        return {m.decode() if isinstance(m, bytes) else m for m in members}
+
     async def set_quiet_period(self, integration_id: str, action_id:str, quiet_period: int | timedelta):
         if _skip_on_ephemeral_run("set_quiet_period", integration_id, action_id):
             return

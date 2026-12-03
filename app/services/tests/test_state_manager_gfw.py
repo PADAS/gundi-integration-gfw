@@ -147,3 +147,64 @@ async def test_reset_generation_starts_at_zero_and_counts_up():
     assert await manager.get_reset_generation("int-1") == 3
     assert await manager.bump_reset_generation("int-1") == 4
     manager.db_client.incr.assert_awaited_once_with("integration_state.int-1.reset_generation")
+
+
+@pytest.mark.asyncio
+async def test_expire_state_sets_a_new_ttl_on_the_key(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.expire = AsyncMock(return_value=1)
+
+    updated = await manager.expire_state("int-1", "kind", ttl_seconds=60, source_id="marker")
+
+    assert updated is True
+    manager.db_client.expire.assert_awaited_once_with("integration_state.int-1.kind.marker", 60)
+
+
+@pytest.mark.asyncio
+async def test_add_to_set_adds_members_and_restarts_the_ttl_together(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    pipe = MagicMock()
+    pipe.execute = AsyncMock(return_value=[2, True])
+    manager.db_client.pipeline = MagicMock(return_value=pipe)
+
+    await manager.add_to_set("int-1", "sent_alerts", ["a", "b"], ttl_seconds=120, source_id="chunk")
+
+    manager.db_client.pipeline.assert_called_once_with(transaction=True)
+    pipe.sadd.assert_called_once_with("integration_state.int-1.sent_alerts.chunk", "a", "b")
+    pipe.expire.assert_called_once_with("integration_state.int-1.sent_alerts.chunk", 120)
+
+
+@pytest.mark.asyncio
+async def test_add_to_set_with_no_members_writes_nothing(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+
+    await manager.add_to_set("int-1", "sent_alerts", [], ttl_seconds=120, source_id="chunk")
+
+    manager.db_client.pipeline.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_set_members_decodes_bytes(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.smembers = AsyncMock(return_value={b"a", b"b"})
+
+    assert await manager.get_set_members("int-1", "sent_alerts", source_id="chunk") == {"a", "b"}
+
+
+@pytest.mark.asyncio
+async def test_new_writes_noop_on_ephemeral_run(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    token = ephemeral_run.set(True)
+    try:
+        assert await manager.expire_state("int-1", "kind", ttl_seconds=60, source_id="m") is False
+        await manager.add_to_set("int-1", "sent_alerts", ["a"], ttl_seconds=60, source_id="m")
+    finally:
+        ephemeral_run.reset(token)
+
+    manager.db_client.expire.assert_not_called()
+    manager.db_client.pipeline.assert_not_called()

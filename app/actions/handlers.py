@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import httpx
+import json
 import logging
 import random
 import app.settings
@@ -30,6 +32,7 @@ from app.services.activity_logger import activity_logger, log_action_activity
 from app.services.action_scheduler import crontab_schedule
 from app.actions.core import action_title
 from app.services.gundi import send_events_to_gundi
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 
 from gundi_client_v2.errors import AuthenticationError, GundiAPIError
@@ -51,7 +54,7 @@ state_manager = IntegrationStateManager()
 sema = asyncio.Semaphore(app.settings.GFW_DATASET_QUERY_CONCURRENCY)
 
 
-async def handle_transformed_data(transformed_data, integration_id, action_id):
+async def handle_transformed_data(transformed_data, integration_id, action_id, raise_transient=False):
     try:
         response = await send_events_to_gundi(
             events=transformed_data,
@@ -62,6 +65,14 @@ async def handle_transformed_data(transformed_data, integration_id, action_id):
         # responses; transport failures still surface as httpx errors. Our own
         # Gundi OAuth failures (AuthenticationError) are deliberately not caught:
         # they are not Sensors API errors, and the runner classifies them.
+        if raise_transient and is_retryable_failure(e):
+            # Gundi is down or overloaded even after the client's own retries:
+            # fail the run so PubSub redelivers it later.
+            logger.warning(
+                f"Sensors API unavailable for integration_id: {integration_id}; failing the run so it is retried. Exception: {e}",
+                extra={'integration_id': integration_id, 'action_id': action_id},
+            )
+            raise
         msg = f'Sensors API returned error for integration_id: {integration_id}. Exception: {e}'
         logger.exception(
             msg,
@@ -272,6 +283,115 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
     return result
 
 
+# Redelivery safety. PubSub resends a command whose run failed for a transient
+# reason, so work a run already did must not be done twice:
+# - a fan-out claims each sub-action or batch job before starting it, and a
+#   redelivered run skips what is claimed;
+# - a send records each batch of alerts Gundi accepted, and a retried send only
+#   sends the rest.
+# Keys carry the dataset's updated_on and the reset generation, so a new dataset
+# version, or Clear Saved Area of Interest, starts fresh.
+CLAIM_TTL_SECONDS = 30 * 60  # while the sub-action or job is being started
+DONE_TTL_SECONDS = 24 * 60 * 60  # once started: until the next daily dataset update
+FORCE_FETCH_TTL_SECONDS = 15 * 60  # a forced run: long enough for its own retries
+SENT_ALERTS_TTL_SECONDS = 48 * 60 * 60  # outlives a pending batch job (24 h) re-sent across polls
+SEND_BATCH_SIZE = 500
+FIRE_FANOUT_MARKERS = "get_nasa_viirs_fire_alerts.dispatched"
+INTEGRATED_FANOUT_MARKERS = "get_gfw_integrated_alerts.dispatched"
+SENT_ALERTS = "sent_alerts"
+
+
+def _fanout_marker(dataset_metadata, geostore_id: str, reset_generation: int, lower: datetime, upper: datetime,
+                   *, force_fetch: bool = False) -> str:
+    parts = [
+        dataset_metadata.dataset,
+        dataset_metadata.updated_on.isoformat(),
+        geostore_id,
+        str(reset_generation),
+        lower.date().isoformat(),
+        upper.date().isoformat(),
+    ]
+    if force_fetch:
+        # Its own short-lived claims: a forced run is never skipped because a
+        # scheduled run already did this window, only its own retries are.
+        parts.append("force")
+    return ":".join(parts)
+
+
+async def _claim(integration_id: str, kind: str, marker: str, *, force_fetch: bool) -> bool:
+    """Claim a piece of fan-out work. False means a run already started it."""
+    return await state_manager.set_if_absent(
+        integration_id, kind,
+        ttl_seconds=FORCE_FETCH_TTL_SECONDS if force_fetch else CLAIM_TTL_SECONDS,
+        source_id=marker,
+    )
+
+
+async def _keep_claim(integration_id: str, kind: str, marker: str, *, force_fetch: bool):
+    """The work started: keep the claim until the next dataset update."""
+    if force_fetch:
+        return
+    try:
+        await state_manager.expire_state(integration_id, kind, ttl_seconds=DONE_TTL_SECONDS, source_id=marker)
+    except Exception:
+        # The work went out; a claim that keeps its short TTL only lets a
+        # redelivery after it lapses start the work again.
+        logger.exception(f"Could not extend fan-out claim {marker} for integration {integration_id}")
+
+
+async def _release_marker(integration_id: str, action_id: str, marker: str):
+    """Forget a claim whose work didn't start, so the retry starts it."""
+    try:
+        await state_manager.delete_state(integration_id, action_id, source_id=marker)
+    except Exception:
+        # The original failure is what the runner reports; a claim left behind
+        # only holds this work back until its short TTL lapses.
+        logger.exception(f"Could not release fan-out claim {marker} for integration {integration_id}")
+
+
+def _alert_key(event: dict) -> str:
+    return hashlib.sha1(json.dumps(event, sort_keys=True, default=str).encode()).hexdigest()
+
+
+async def send_alerts_once(transformed_data, integration_id: str, action_id: str, *, sent_marker: str,
+                           raise_transient: bool = False) -> dict:
+    """
+    Send the alerts not yet sent under `sent_marker`, in batches, recording each
+    batch once Gundi accepts it. A retry (a redelivered sub-action, or a pending
+    batch job polled again) then sends only what didn't go through.
+
+    Returns {"sent", "already_sent"}, plus "error" when a batch was rejected.
+    With `raise_transient`, a transient Gundi failure raises instead, so the
+    runner fails the run and PubSub redelivers it.
+    """
+    already = await state_manager.get_set_members(integration_id, SENT_ALERTS, source_id=sent_marker)
+    unsent = {}
+    for event in transformed_data:
+        key = _alert_key(event)
+        if key not in already:
+            unsent.setdefault(key, event)
+    keys = list(unsent)
+    result = {"sent": 0, "already_sent": len(transformed_data) - len(keys)}
+    for i in range(0, len(keys), SEND_BATCH_SIZE):
+        batch = keys[i:i + SEND_BATCH_SIZE]
+        response = await handle_transformed_data(
+            [unsent[k] for k in batch], integration_id, action_id, raise_transient=raise_transient,
+        )
+        if isinstance(response, dict) and "error" in response:
+            result["error"] = response["error"]
+            return result
+        try:
+            await state_manager.add_to_set(
+                integration_id, SENT_ALERTS, batch, ttl_seconds=SENT_ALERTS_TTL_SECONDS, source_id=sent_marker,
+            )
+        except Exception:
+            # Gundi has the batch. Failing the run now would resend it, so log:
+            # only a later retry of this same send would repeat it.
+            logger.exception(f"Could not record {len(batch)} sent alerts for integration {integration_id}")
+        result["sent"] += len(batch)
+    return result
+
+
 def generate_date_pairs(lower_date, upper_date, interval=10):
     """
     Split [lower_date, upper_date] into chunks of at most `interval` days, newest first.
@@ -293,6 +413,7 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
 
     fire_dataset_metadata = None
     fire_alerts_actions_triggered = 0
+    fire_alerts_actions_already_sent = 0
 
     # Use the geostore ID from AOI data
     geostore_ids = [action_config.aoi_data.attributes.geostore]
@@ -353,6 +474,20 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
     if fire_dataset_metadata:
         for geostore_id in geostore_ids:
             for lower, upper in generate_date_pairs(start_date, end_date, interval=7):
+                # Claim the chunk before triggering it: a redelivered command finds
+                # the claim and skips it instead of fetching and posting it again.
+                force_fetch = action_config.pull_events_config.force_fetch
+                marker = _fanout_marker(
+                    fire_dataset_metadata, geostore_id, action_config.reset_generation, lower, upper,
+                    force_fetch=force_fetch,
+                )
+                if not await _claim(str(integration.id), FIRE_FANOUT_MARKERS, marker, force_fetch=force_fetch):
+                    logger.info(
+                        f"Fire alerts for {lower.date()} to {upper.date()} were already requested for this dataset update; skipping.",
+                        extra={"integration_id": str(integration.id), "geostore_id": geostore_id},
+                    )
+                    fire_alerts_actions_already_sent += 1
+                    continue
                 # Trigger "get_nasa_viirs_fire_alerts" sub-action
                 config = GetNasaVIIRSFireAlertsForGeostoreID(
                     integration_id=str(integration.id),
@@ -363,11 +498,16 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
                     reset_generation=action_config.reset_generation,
                 )
 
-                await trigger_action(
-                    integration.id,
-                    action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range.__name__.replace("action_", ""),
-                    config=config
-                )
+                try:
+                    await trigger_action(
+                        integration.id,
+                        action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range.__name__.replace("action_", ""),
+                        config=config
+                    )
+                except Exception:
+                    await _release_marker(str(integration.id), FIRE_FANOUT_MARKERS, marker)
+                    raise
+                await _keep_claim(str(integration.id), FIRE_FANOUT_MARKERS, marker, force_fetch=force_fetch)
                 fire_alerts_actions_triggered += 1
 
         # Save status for fire dataset
@@ -386,7 +526,7 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
             )
 
     # Set tiered quiet period based on outcome
-    if fire_alerts_actions_triggered > 0:
+    if fire_alerts_actions_triggered > 0 or fire_alerts_actions_already_sent > 0:
         # Work was done - long quiet period to rate limit expensive queries
         quiet_minutes = random.randint(120, 240)
     else:
@@ -400,6 +540,7 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
 
     return {
         "fire_alerts_actions_triggered": fire_alerts_actions_triggered,
+        "fire_alerts_actions_already_sent": fire_alerts_actions_already_sent,
         "quiet_period_minutes": quiet_minutes
     }
 
@@ -416,6 +557,7 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
         "jobs_pending": 0,
         "jobs_failed": 0,
         "batch_jobs_created": 0,
+        "batch_jobs_already_created": 0,
         "total_alerts_processed": 0
     }
 
@@ -475,10 +617,13 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
                             # Cleared while this job was downloading: drop it unsent.
                             await state_manager.remove_pending_job(str(integration.id), action_id, job_id)
                             return _stale_area_result(str(integration.id), action_id, current_geostore)
-                        send_result = await handle_transformed_data(
+                        # Recorded per job: a job kept pending after a failed send
+                        # re-sends only the alerts Gundi didn't take.
+                        send_result = await send_alerts_once(
                             transformed_data,
                             str(integration.id),
-                            action_id
+                            action_id,
+                            sent_marker=f"job.{job_id}",
                         )
                         if isinstance(send_result, dict) and "error" in send_result:
                             # Keep the job pending so the next poll re-downloads and
@@ -616,6 +761,21 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
     else:
         # Create batch query for the full lookback period
         for geostore_id in geostore_ids:
+            # Claim the window before creating its batch job: a redelivered command
+            # finds the claim and doesn't create a second job for the same data.
+            force_fetch = action_config.pull_events_config.force_fetch
+            marker = _fanout_marker(
+                integrated_dataset_metadata, geostore_id, action_config.reset_generation, start_date, end_date,
+                force_fetch=force_fetch,
+            )
+            if not await _claim(str(integration.id), INTEGRATED_FANOUT_MARKERS, marker, force_fetch=force_fetch):
+                logger.info(
+                    f"A batch job for {start_date.date()} to {end_date.date()} was already created for this dataset update; skipping.",
+                    extra={"integration_id": str(integration.id), "geostore_id": geostore_id},
+                )
+                result["batch_jobs_already_created"] += 1
+                continue
+            job_saved = False
             try:
                 async with sema:
                     batch_result = await dataapi.query_batch_gfw_integrated_alerts(
@@ -639,6 +799,8 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
                         "created_at": datetime.now(tz=timezone.utc).isoformat()
                     }
                     await state_manager.add_pending_job(str(integration.id), action_id, job_data)
+                    job_saved = True
+                    await _keep_claim(str(integration.id), INTEGRATED_FANOUT_MARKERS, marker, force_fetch=force_fetch)
                     result["batch_jobs_created"] += 1
                     
                     logger.info(
@@ -652,6 +814,11 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
                     
             except Exception as e:
                 logger.exception(f"Error creating batch query for geostore {geostore_id}: {e}")
+            finally:
+                # No saved job means nothing will poll it (a job created but never
+                # saved is never downloaded), so let the next run create one.
+                if not job_saved:
+                    await _release_marker(str(integration.id), INTEGRATED_FANOUT_MARKERS, marker)
 
         # Save status for integrated alerts dataset
         integrated_dataset_status = DatasetStatus(
@@ -672,7 +839,7 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
     if result["jobs_pending"] > 0:
         # Jobs still processing - very short quiet period to poll frequently
         quiet_minutes = 0
-    elif result["batch_jobs_created"] > 0 or result["jobs_completed"] > 0:
+    elif result["batch_jobs_created"] > 0 or result["batch_jobs_already_created"] > 0 or result["jobs_completed"] > 0:
         # Work was done - long quiet period to rate limit expensive operations
         quiet_minutes = random.randint(240, 720)
     else:
@@ -712,10 +879,15 @@ async def action_get_gfw_integrated_alerts_for_date_range(
     if integrated_alerts:
         logger.info(f"Integrated alerts pulled with success.")
         transformed_data = [transform_integrated_alert(alert) for alert in integrated_alerts]
-        await handle_transformed_data(
+        send_result = await send_alerts_once(
             transformed_data,
             str(integration.id),
-            "pull_events"
+            "pull_events",
+            sent_marker=_fanout_marker(
+                action_config.dataset, action_config.geostore_id, action_config.reset_generation,
+                action_config.date_range[0], action_config.date_range[1],
+            ),
+            raise_transient=True,
         )
         total_alerts += len(integrated_alerts)
 
@@ -725,7 +897,10 @@ async def action_get_gfw_integrated_alerts_for_date_range(
         latest_updated_on=action_config.dataset.updated_on
     )
 
-    return {"dataset": DATASET_GFW_INTEGRATED_ALERTS, "response": dataset_status.dict(), "total_alerts": total_alerts}
+    result = {"dataset": DATASET_GFW_INTEGRATED_ALERTS, "response": dataset_status.dict(), "total_alerts": total_alerts}
+    if integrated_alerts:
+        result.update(send_result)
+    return result
 
 async def action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range(
         integration: Integration,
@@ -748,10 +923,17 @@ async def action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range(
     if fire_alerts:
         logger.info(f"Total fire alerts fetched: {len(fire_alerts)}")
         transformed_data = [transform_fire_alert(alert) for alert in fire_alerts]
-        await handle_transformed_data(
+        # A transient Gundi failure fails the run, and the redelivered run sends
+        # only the alerts that didn't go through. A rejection is logged, not retried.
+        send_result = await send_alerts_once(
             transformed_data,
             str(integration.id),
-            "pull_events"
+            "pull_events",
+            sent_marker=_fanout_marker(
+                action_config.dataset, action_config.geostore_id, action_config.reset_generation,
+                action_config.date_range[0], action_config.date_range[1],
+            ),
+            raise_transient=True,
         )
         total_alerts += len(fire_alerts)
 
@@ -761,7 +943,10 @@ async def action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range(
         latest_updated_on=action_config.dataset.updated_on
     )
 
-    return {"dataset": DATASET_NASA_VIIRS_FIRE_ALERTS, "response": dataset_status.dict(), "total_alerts": total_alerts}
+    result = {"dataset": DATASET_NASA_VIIRS_FIRE_ALERTS, "response": dataset_status.dict(), "total_alerts": total_alerts}
+    if fire_alerts:
+        result.update(send_result)
+    return result
 
 
 
