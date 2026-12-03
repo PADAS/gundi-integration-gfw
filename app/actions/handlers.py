@@ -23,8 +23,10 @@ from app.actions.configurations import (
     GetIntegratedAlertsForGeostoreID,
     SampleDataConfig,
     ClearCacheConfig,
+    CheckShareLinkConfig,
     get_pull_events_config,
 )
+from app.actions.share_link import check_share_link
 from app.actions.utils import summarize_by_confidence, fire_alert_confidence, integrated_alert_confidence, unique_alerts
 from app.services.errors import ConfigurationNotFound, ConfigurationValidationError, IntegrationConfigurationError
 from app.services.action_scheduler import trigger_action
@@ -40,6 +42,8 @@ from gundi_core.schemas.v2 import Integration, LogLevel
 from pydantic import ValidationError
 
 GFW_INTEGRATED_ALERTS = "gfwgladalert"
+# The share link the cached area was read from (pull_events state).
+SHARE_LINK_STATE = "share_link"
 GFW_FIRE_ALERT = "gfwfirealert"
 
 logger = logging.getLogger(__name__)
@@ -173,30 +177,65 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
     dataapi = DataAPI(**auth_config.data_api_credentials())
     aoi_data = None
 
-    # Prefer cached AOI data, fall back to API if not available
-    cached_data = await state_manager.get_aoi_data(str(integration.id))
-    if cached_data:
+    # Prefer the cached area while the share link is the one it was read from.
+    # A new link (or one not recorded yet) is checked: a link that doesn't point
+    # to a saved area stops the run with a message saying what to fix, and one
+    # that points to another area replaces the old one, as Clear Saved Area does.
+    integration_id = str(integration.id)
+    share_link = str(action_config.gfw_share_link_url)
+    pull_action_id = action_pull_events.__name__.replace("action_", "")
+    cached_data = await state_manager.get_aoi_data(integration_id)
+    saved_link = (await state_manager.get_state(integration_id, pull_action_id, SHARE_LINK_STATE) or {}).get("url")
+    if cached_data and saved_link == share_link:
         aoi_data = AOIData.parse_obj(cached_data)
         logger.info(f"Using cached AOI data for integration {integration.id}")
     else:
         try:
-            aoi_id = await dataapi.aoi_from_url(action_config.gfw_share_link_url)
-            aoi_data = await dataapi.get_aoi(aoi_id=aoi_id)
-            # Cache the AOI data for future use
-            await state_manager.set_aoi_data(str(integration.id), aoi_data.dict())
-            logger.info(f"Fetched and cached AOI data for integration {integration.id}")
+            check = await check_share_link(dataapi, share_link)
         except Exception as e:
-            msg = f"Failed to fetch AOI data for {action_config.gfw_share_link_url} and no cached data is available: {e}"
-            logger.error(msg, extra={"needs_attention": True, "integration_id": str(integration.id)})
+            msg = f"Alerts weren't fetched because the saved area couldn't be read from Global Nature Watch: {e}"
+            logger.error(msg, extra={"needs_attention": True, "integration_id": integration_id})
             await log_action_activity(
                 integration_id=integration.id,
-                action_id=action_pull_events.__name__.replace("action_", ""),
+                action_id=pull_action_id,
                 level=LogLevel.ERROR,
                 title=msg,
-                data={"error": str(e)}
+                data={"error": str(e), "share_link": share_link}
             )
             result["message"] = msg
             return result
+        if not check.valid:
+            msg = f"Alerts weren't fetched because of the share link. {check.message}"
+            logger.error(msg, extra={"needs_attention": True, "integration_id": integration_id})
+            await log_action_activity(
+                integration_id=integration.id,
+                action_id=pull_action_id,
+                level=LogLevel.ERROR,
+                title=msg,
+                data={"share_link": share_link, "aoi_id": check.aoi_id}
+            )
+            result["message"] = msg
+            return result
+        aoi_data = check.aoi_data
+        previous_aoi_id = AOIData.parse_obj(cached_data).id if cached_data else None
+        if previous_aoi_id and previous_aoi_id != aoi_data.id:
+            reset = await reset_saved_area(integration_id)
+            msg = (
+                f"The share link changed to the saved area '{aoi_data.attributes.name}', so alerts are now "
+                "fetched for that area, starting with the lookback days."
+            )
+            logger.info(msg, extra={"integration_id": integration_id, "aoi_id": aoi_data.id, "previous_aoi_id": previous_aoi_id})
+            await log_action_activity(
+                integration_id=integration.id,
+                action_id=pull_action_id,
+                level=LogLevel.INFO,
+                title=msg,
+                data={"share_link": share_link, "aoi_id": aoi_data.id, "previous_aoi_id": previous_aoi_id, **reset}
+            )
+        # Cache the AOI data for future use
+        await state_manager.set_aoi_data(integration_id, aoi_data.dict())
+        await state_manager.set_state(integration_id, pull_action_id, {"url": share_link}, source_id=SHARE_LINK_STATE)
+        logger.info(f"Fetched and cached AOI data for integration {integration.id}")
 
     # Some AOIs do not have an associated Geostore so we short-circuit here and report in the logs.
     if not aoi_data.attributes.geostore:
@@ -1067,10 +1106,12 @@ async def sample_integration_data(
             logger.warning(f"Could not read cached AOI data for {integration_id}: {e}")
     if not aoi_data:
         try:
-            aoi_id = await dataapi.aoi_from_url(pull_config.gfw_share_link_url)
-            aoi_data = await dataapi.get_aoi(aoi_id=aoi_id)
+            check = await check_share_link(dataapi, pull_config.gfw_share_link_url)
         except Exception as e:
             return {"error": f"Failed to fetch AOI data for {pull_config.gfw_share_link_url}: {e}"}
+        if not check.valid:
+            return {"error": check.message, "aoi_id": check.aoi_id}
+        aoi_data = check.aoi_data
 
     geostore_id = aoi_data.attributes.geostore
     if not geostore_id:
@@ -1174,6 +1215,51 @@ async def action_sample_data(integration: Integration, action_config: SampleData
     return result
 
 
+async def reset_saved_area(integration_id: str) -> dict:
+    """
+    Forget the saved area and everything tied to it: the cached area, the wait
+    between queries for each feed, the last dataset update each feed has seen,
+    and integrated-alert jobs still queued for it.
+    """
+    # First, so work already queued stops before it sends or saves anything.
+    await state_manager.bump_reset_generation(integration_id)
+    cleared = await state_manager.delete_aoi_data(integration_id)
+    for feed in ("fire_alerts", "integrated_alerts"):
+        await state_manager.set_quiet_period(integration_id, feed, 0)
+    for dataset in (DATASET_NASA_VIIRS_FIRE_ALERTS, DATASET_GFW_INTEGRATED_ALERTS):
+        await state_manager.delete_state(integration_id, "pull_events", source_id=dataset)
+    jobs_action_id = action_get_gfw_integrated_alerts.__name__.replace("action_", "")
+    pending_jobs = await state_manager.get_pending_jobs(integration_id, jobs_action_id)
+    for job in pending_jobs:
+        await state_manager.remove_pending_job(integration_id, jobs_action_id, job["job_id"])
+    return {"cleared": cleared, "pending_jobs_removed": len(pending_jobs)}
+
+
+@action_title("Check Share Link")
+async def action_check_share_link(integration: Integration, action_config: CheckShareLinkConfig):
+    """
+    Say whether a share link points to a saved area this integration can watch,
+    and what to do when it doesn't. Checks the given link, or the route's saved one.
+    Runs on a route that isn't saved yet too, so the portal can check a link as it's typed.
+    """
+    share_link = action_config.gfw_share_link_url
+    if not share_link:
+        try:
+            share_link = str(get_pull_events_config(integration).gfw_share_link_url)
+        except (ConfigurationNotFound, ConfigurationValidationError):
+            return {"valid": False, "message": "There's no share link to check yet. Paste the share link of an area saved under My Areas in Global Nature Watch."}
+    try:
+        auth_config = get_auth_config(integration)
+    except ConfigurationNotFound:
+        auth_config = AuthenticateConfig()  # not set up yet: the account Gundi provides
+    try:
+        dataapi = DataAPI(**auth_config.data_api_credentials())
+    except IntegrationConfigurationError as e:
+        return {"valid": False, "message": str(e)}
+    check = await check_share_link(dataapi, share_link)
+    return check.dict(exclude={"aoi_data"})
+
+
 @action_title("Clear Saved Area of Interest")
 @activity_logger(on_completion=False)  # the entry below is the completion record
 async def action_clear_cache(integration: Integration, action_config: ClearCacheConfig):
@@ -1186,18 +1272,9 @@ async def action_clear_cache(integration: Integration, action_config: ClearCache
     feed, the last dataset update each feed has seen, and integrated-alert jobs
     still queued for the old area.
     """
-    integration_id = str(integration.id)
-    # First, so work already queued stops before it sends or saves anything.
-    await state_manager.bump_reset_generation(integration_id)
-    cleared = await state_manager.delete_aoi_data(integration_id)
-    for feed in ("fire_alerts", "integrated_alerts"):
-        await state_manager.set_quiet_period(integration_id, feed, 0)
-    for dataset in (DATASET_NASA_VIIRS_FIRE_ALERTS, DATASET_GFW_INTEGRATED_ALERTS):
-        await state_manager.delete_state(integration_id, "pull_events", source_id=dataset)
-    jobs_action_id = action_get_gfw_integrated_alerts.__name__.replace("action_", "")
-    pending_jobs = await state_manager.get_pending_jobs(integration_id, jobs_action_id)
-    for job in pending_jobs:
-        await state_manager.remove_pending_job(integration_id, jobs_action_id, job["job_id"])
+    reset = await reset_saved_area(str(integration.id))
+    cleared = reset["cleared"]
+    pending_jobs_removed = reset["pending_jobs_removed"]
 
     message = (
         "Cleared the saved area of interest. The next run reads it again from the share link"
@@ -1209,6 +1286,6 @@ async def action_clear_cache(integration: Integration, action_config: ClearCache
         action_id=action_clear_cache.__name__.replace("action_", ""),
         level=LogLevel.INFO,
         title=message,
-        data={"cleared": cleared, "pending_jobs_removed": len(pending_jobs)},
+        data={"cleared": cleared, "pending_jobs_removed": pending_jobs_removed},
     )
-    return {"cleared": cleared, "pending_jobs_removed": len(pending_jobs), "message": message}
+    return {"cleared": cleared, "pending_jobs_removed": pending_jobs_removed, "message": message}
