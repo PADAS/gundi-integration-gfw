@@ -1,5 +1,6 @@
 """A redelivered fan-out command (PubSub retrying a run that failed after its
 side effects) must not start the same sub-actions or batch jobs again."""
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,7 +14,10 @@ from app.actions.configurations import (
 )
 from app.actions.gfwclient import AOIData, DatasetResponseItem
 from app.actions.handlers import (
+    CLAIM_IN_PROGRESS,
     CLAIM_TTL_SECONDS,
+    FIRE_FANOUT_MARKERS,
+    INTEGRATED_FANOUT_MARKERS,
     DONE_TTL_SECONDS,
     FORCE_FETCH_TTL_SECONDS,
     action_get_gfw_integrated_alerts,
@@ -55,19 +59,21 @@ def gfw_integration(integration_v2_as_dict):
     return Integration.parse_obj(data)
 
 
-def fire_config(**pull_overrides):
+def fire_config(window_end=None, **pull_overrides):
     return GetFireAlertsDatasetAndGeostoresConfig(
         integration_id=INTEGRATION_ID,
         pull_events_config=PullEventsConfig(gfw_share_link_url=SHARE_LINK, fire_lookback_days=10, **pull_overrides),
         aoi_data=_aoi(),
+        window_end=window_end,
     )
 
 
-def integrated_config(**pull_overrides):
+def integrated_config(window_end=None, **pull_overrides):
     return GetIntegratedAlertsDatasetAndGeostoresConfig(
         integration_id=INTEGRATION_ID,
         pull_events_config=PullEventsConfig(gfw_share_link_url=SHARE_LINK, **pull_overrides),
         aoi_data=_aoi(),
+        window_end=window_end,
     )
 
 
@@ -75,27 +81,33 @@ def integrated_config(**pull_overrides):
 def state(mocker):
     """A state manager whose claims and sent-alert sets behave like Redis."""
     ttls = {}  # (integration, kind, marker) -> ttl seconds
+    values = {}  # (integration, kind, marker) -> value
     sets = {}
+    locks = {}
     state = MagicMock()
     state.ttls = ttls
+    state.values = values
     state.sets = sets
 
-    async def set_if_absent(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+    async def set_if_absent(integration_id, action_id, *, ttl_seconds, source_id="no-source", value="1"):
         key = (integration_id, action_id, source_id)
         if key in ttls:
             return False
         ttls[key] = ttl_seconds
+        values[key] = value
         return True
 
-    async def expire_state(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+    async def set_value(integration_id, action_id, value, *, ttl_seconds, source_id="no-source"):
         key = (integration_id, action_id, source_id)
-        if key not in ttls:
-            return False
         ttls[key] = ttl_seconds
-        return True
+        values[key] = value
+
+    async def get_value(integration_id, action_id, source_id="no-source"):
+        return values.get((integration_id, action_id, source_id))
 
     async def delete_state(integration_id, action_id, source_id="no-source"):
         ttls.pop((integration_id, action_id, source_id), None)
+        values.pop((integration_id, action_id, source_id), None)
 
     async def get_set_members(integration_id, action_id, source_id="no-source"):
         return set(sets.get((integration_id, action_id, source_id), set()))
@@ -103,11 +115,25 @@ def state(mocker):
     async def add_to_set(integration_id, action_id, members, *, ttl_seconds, source_id="no-source"):
         sets.setdefault((integration_id, action_id, source_id), set()).update(members)
 
+    async def acquire_lock(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+        key = (integration_id, action_id, source_id)
+        if key in locks:
+            return None
+        locks[key] = "token"
+        return "token"
+
+    async def release_lock(integration_id, action_id, token, source_id="no-source"):
+        locks.pop((integration_id, action_id, source_id), None)
+
     state.set_if_absent = AsyncMock(side_effect=set_if_absent)
-    state.expire_state = AsyncMock(side_effect=expire_state)
+    state.set_value = AsyncMock(side_effect=set_value)
+    state.get_value = AsyncMock(side_effect=get_value)
     state.delete_state = AsyncMock(side_effect=delete_state)
     state.get_set_members = AsyncMock(side_effect=get_set_members)
     state.add_to_set = AsyncMock(side_effect=add_to_set)
+    state.acquire_lock = AsyncMock(side_effect=acquire_lock)
+    state.extend_lock = AsyncMock(return_value=True)
+    state.release_lock = AsyncMock(side_effect=release_lock)
     state.get_aoi_data = AsyncMock(return_value=_aoi().dict())
     state.get_reset_generation = AsyncMock(return_value=0)
     state.get_state = AsyncMock(return_value=None)  # dataset never processed: fan out
@@ -248,8 +274,9 @@ async def test_integrated_job_that_was_never_saved_is_created_again(gfw_integrat
     state.add_pending_job = AsyncMock(side_effect=[RedisError("down"), None])
     first = await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config())
     assert first["batch_jobs_created"] == 0
+    assert first["batch_jobs_not_created"] == 1
+    state.set_state.assert_not_awaited()  # the dataset update stays unprocessed
 
-    state.get_state = AsyncMock(return_value=None)
     second = await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config())
 
     assert second["batch_jobs_created"] == 1
@@ -282,3 +309,66 @@ async def test_forced_integrated_run_is_not_blocked_by_a_scheduled_run(gfw_integ
     await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config(force_fetch=True))
 
     assert dataapi.query_batch_gfw_integrated_alerts.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_fire_chunk_claimed_but_never_triggered_is_triggered_once_the_claim_lapses(
+    gfw_integration, state, dataapi, trigger
+):
+    # Another run claimed every chunk and stopped before triggering them.
+    await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config())
+    for key in list(state.values):
+        state.values[key] = CLAIM_IN_PROGRESS
+    trigger.reset_mock()
+    state.set_state.reset_mock()
+    state.get_state = AsyncMock(return_value=None)
+
+    held = await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config())
+
+    assert held["fire_alerts_actions_in_progress"] == 2
+    assert held["fire_alerts_actions_already_sent"] == 0
+    trigger.assert_not_awaited()
+    state.set_state.assert_not_awaited()  # the dataset update stays unprocessed
+    assert held["quiet_period_minutes"] <= 60
+
+    for key in [k for k in state.values if k[1] == FIRE_FANOUT_MARKERS]:
+        await state.delete_state(*key)  # the claims lapse
+    retried = await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config())
+
+    assert retried["fire_alerts_actions_triggered"] == 2
+    state.set_state.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_integrated_job_another_run_is_creating_holds_the_dataset_back(gfw_integration, state, dataapi):
+    await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config())
+    for key in [k for k in state.values if k[1] == INTEGRATED_FANOUT_MARKERS]:
+        state.values[key] = CLAIM_IN_PROGRESS
+    state.set_state.reset_mock()
+
+    result = await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config())
+
+    assert result["batch_jobs_in_progress"] == 1
+    assert dataapi.query_batch_gfw_integrated_alerts.await_count == 1
+    state.set_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_fire_fanout_queries_the_window_it_was_sent_with(gfw_integration, state, dataapi, trigger):
+    window_end = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+    await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(window_end=window_end))
+
+    ranges = [call.kwargs["config"].date_range for call in trigger.await_args_list]
+    assert ranges[0][1] == window_end
+    assert min(lower for lower, _ in ranges) == datetime(2026, 11, 24, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_integrated_fanout_queries_the_window_it_was_sent_with(gfw_integration, state, dataapi):
+    window_end = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+    await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config(window_end=window_end))
+
+    _, end = dataapi.query_batch_gfw_integrated_alerts.await_args.kwargs["date_range"]
+    assert end == window_end

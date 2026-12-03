@@ -6,7 +6,7 @@ import pytest
 from gundi_core.schemas.v2 import Integration, LogLevel
 
 from app.actions.configurations import CheckShareLinkConfig, PullEventsConfig
-from app.actions.gfwclient import AOIData, GFWClientException
+from app.actions.gfwclient import AOIData, GFWClientException, ShareLinkNotAnAreaError
 from app.actions.handlers import SHARE_LINK_STATE, action_check_share_link, action_pull_events
 from app.actions.share_link import check_share_link, describe_link
 
@@ -78,6 +78,19 @@ async def test_a_country_dashboard_link_says_what_to_do():
     assert not check.valid
     assert "country dashboard" in check.message
     assert "My Areas" in check.message
+
+
+@pytest.mark.asyncio
+async def test_a_short_link_is_described_by_where_it_leads():
+    api = MagicMock()
+    api.aoi_from_url = AsyncMock(side_effect=ShareLinkNotAnAreaError(
+        "no area", resolved_url="https://www.globalnaturewatch.org/dashboards/country/TTO/",
+    ))
+
+    check = await check_share_link(api, "https://gfw.global/abc")
+
+    assert not check.valid
+    assert "country dashboard" in check.message
 
 
 @pytest.mark.asyncio
@@ -288,3 +301,18 @@ async def test_check_action_uses_the_shared_account_when_no_sign_in_is_set_up(mo
 
     assert result["valid"] is True
     assert data_api.call_args.kwargs["account_label"] == "gundi-default-account"
+
+
+@pytest.mark.asyncio
+async def test_pull_events_gives_both_fan_outs_the_same_query_window(mocker, gfw_integration, state, reset, activity_log):
+    api = dataapi_for({LINK_A: aoi()})
+    mocker.patch("app.actions.handlers.DataAPI", return_value=api)
+    trigger = mocker.patch("app.actions.handlers.trigger_action", AsyncMock())
+    state.is_quiet_period = AsyncMock(return_value=False)
+
+    await action_pull_events(integration=gfw_integration, action_config=PullEventsConfig(gfw_share_link_url=LINK_A))
+
+    configs = [call.kwargs["config"] for call in trigger.await_args_list]
+    assert len(configs) == 2
+    assert configs[0].window_end is not None
+    assert configs[0].window_end == configs[1].window_end

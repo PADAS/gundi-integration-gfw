@@ -37,7 +37,7 @@ def describe_link(url: str) -> str:
     parts = urlsplit(str(url))
     host = (parts.hostname or "").lower()
     path = parts.path.lower()
-    if not any(name in host for name in ("globalforestwatch.org", "globalnaturewatch.org")):
+    if not any(host == name or host.endswith("." + name) for name in ("globalforestwatch.org", "globalnaturewatch.org")):
         return "a page outside Global Nature Watch"
     if "/dashboards/country" in path:
         return "a country dashboard"
@@ -67,9 +67,11 @@ async def check_share_link(dataapi, url) -> ShareLinkCheck:
     url = str(url)
     try:
         aoi_id = await dataapi.aoi_from_url(url)
-    except GFWClientException:
+    except GFWClientException as e:
+        # A short link is described by where it led, not by the short link itself.
+        opened = getattr(e, "resolved_url", None) or url
         return _invalid(
-            f"The share link doesn't point to a saved area: it opens {describe_link(url)}. {SAVE_AREA_HINT}"
+            f"The share link doesn't point to a saved area: it opens {describe_link(opened)}. {SAVE_AREA_HINT}"
         )
     except httpx.HTTPError:
         # Not a Global Nature Watch area link, and following it failed too.

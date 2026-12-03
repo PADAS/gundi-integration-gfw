@@ -319,6 +319,8 @@ class GetFireAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     reset_generation: int = 0
     pull_events_config: PullEventsConfig
     aoi_data: AOIData
+    # End of the query window pull_events chose; commands queued before it existed use the next midnight.
+    window_end: Optional[datetime] = None
 
 
 class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
@@ -327,6 +329,8 @@ class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     reset_generation: int = 0
     pull_events_config: PullEventsConfig
     aoi_data: AOIData
+    # End of the query window pull_events chose; commands queued before it existed use the next midnight.
+    window_end: Optional[datetime] = None
 
 
 class GetNasaVIIRSFireAlertsForGeostoreID(InternalActionConfiguration):

@@ -150,15 +150,78 @@ async def test_reset_generation_starts_at_zero_and_counts_up():
 
 
 @pytest.mark.asyncio
-async def test_expire_state_sets_a_new_ttl_on_the_key(mocker):
+async def test_set_value_replaces_the_value_with_a_ttl(mocker):
     manager = IntegrationStateManager()
     manager.db_client = MagicMock()
-    manager.db_client.expire = AsyncMock(return_value=1)
+    manager.db_client.set = AsyncMock(return_value=True)
 
-    updated = await manager.expire_state("int-1", "kind", ttl_seconds=60, source_id="marker")
+    await manager.set_value("int-1", "kind", "done", ttl_seconds=60, source_id="marker")
 
-    assert updated is True
-    manager.db_client.expire.assert_awaited_once_with("integration_state.int-1.kind.marker", 60)
+    manager.db_client.set.assert_awaited_once_with("integration_state.int-1.kind.marker", "done", ex=60)
+
+
+@pytest.mark.asyncio
+async def test_get_value_decodes_bytes_and_returns_none_when_gone(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.get = AsyncMock(side_effect=[b"done", None])
+
+    assert await manager.get_value("int-1", "kind", source_id="marker") == "done"
+    assert await manager.get_value("int-1", "kind", source_id="marker") is None
+
+
+@pytest.mark.asyncio
+async def test_set_if_absent_stores_the_given_value(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.set = AsyncMock(return_value=True)
+
+    assert await manager.set_if_absent("int-1", "kind", ttl_seconds=60, source_id="m", value="in_progress") is True
+
+    manager.db_client.set.assert_awaited_once_with("integration_state.int-1.kind.m", "in_progress", ex=60, nx=True)
+
+
+@pytest.mark.asyncio
+async def test_acquire_lock_returns_a_token_only_when_free(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.set = AsyncMock(side_effect=[True, None])
+
+    token = await manager.acquire_lock("int-1", "sending_alerts", ttl_seconds=60, source_id="chunk")
+    assert token
+    assert await manager.acquire_lock("int-1", "sending_alerts", ttl_seconds=60, source_id="chunk") is None
+
+    key, value = manager.db_client.set.await_args_list[0].args
+    assert key == "integration_state.int-1.sending_alerts.chunk"
+    assert value == token
+    assert manager.db_client.set.await_args_list[0].kwargs == {"ex": 60, "nx": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned, expected", [(1, True), (0, False)])
+async def test_extend_lock_only_extends_the_owners_lock(mocker, owned, expected):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.eval = AsyncMock(return_value=owned)
+
+    assert await manager.extend_lock("int-1", "sending_alerts", "tok", ttl_seconds=60, source_id="chunk") is expected
+
+    script, numkeys, key, token, ttl = manager.db_client.eval.await_args.args
+    assert "get" in script and "expire" in script
+    assert (numkeys, key, token, ttl) == (1, "integration_state.int-1.sending_alerts.chunk", "tok", 60)
+
+
+@pytest.mark.asyncio
+async def test_release_lock_only_deletes_the_owners_lock(mocker):
+    manager = IntegrationStateManager()
+    manager.db_client = MagicMock()
+    manager.db_client.eval = AsyncMock(return_value=0)
+
+    await manager.release_lock("int-1", "sending_alerts", "tok", source_id="chunk")
+
+    script, numkeys, key, token = manager.db_client.eval.await_args.args
+    assert "get" in script and "del" in script
+    assert (numkeys, key, token) == (1, "integration_state.int-1.sending_alerts.chunk", "tok")
 
 
 @pytest.mark.asyncio
@@ -201,10 +264,15 @@ async def test_new_writes_noop_on_ephemeral_run(mocker):
     manager.db_client = MagicMock()
     token = ephemeral_run.set(True)
     try:
-        assert await manager.expire_state("int-1", "kind", ttl_seconds=60, source_id="m") is False
+        await manager.set_value("int-1", "kind", "done", ttl_seconds=60, source_id="m")
         await manager.add_to_set("int-1", "sent_alerts", ["a"], ttl_seconds=60, source_id="m")
+        lock = await manager.acquire_lock("int-1", "sending_alerts", ttl_seconds=60, source_id="m")
+        assert lock
+        assert await manager.extend_lock("int-1", "sending_alerts", lock, ttl_seconds=60, source_id="m") is True
+        await manager.release_lock("int-1", "sending_alerts", lock, source_id="m")
     finally:
         ephemeral_run.reset(token)
 
-    manager.db_client.expire.assert_not_called()
+    manager.db_client.set.assert_not_called()
+    manager.db_client.eval.assert_not_called()
     manager.db_client.pipeline.assert_not_called()

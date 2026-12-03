@@ -81,6 +81,9 @@ def mock_state(mocker, action_config):
     state.set_quiet_period = AsyncMock()
     state.get_set_members = AsyncMock(return_value=set())  # nothing sent yet
     state.add_to_set = AsyncMock()
+    state.acquire_lock = AsyncMock(return_value="token")
+    state.extend_lock = AsyncMock(return_value=True)
+    state.release_lock = AsyncMock()
     mocker.patch("app.actions.handlers.state_manager", state)
     return state
 

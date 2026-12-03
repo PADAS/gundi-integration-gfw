@@ -9,7 +9,9 @@ from gundi_core.schemas.v2 import Integration
 from app.actions import handlers
 from app.actions.configurations import GetNasaVIIRSFireAlertsForGeostoreID
 from app.actions.gfwclient import DatasetResponseItem
-from app.actions.handlers import action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range, send_alerts_once
+from app.actions.handlers import (
+    AlertsBeingSent, SEND_LOCKS, action_get_nasa_viirs_fire_alerts_for_geostore_and_date_range, send_alerts_once,
+)
 
 
 INTEGRATION_ID = "779ff3ab-5589-4f4c-9e0a-ae8d6c9edff0"
@@ -31,8 +33,24 @@ def state(mocker):
     async def add_to_set(integration_id, action_id, members, *, ttl_seconds, source_id="no-source"):
         sets.setdefault((integration_id, action_id, source_id), set()).update(members)
 
+    locks = {}
+
+    async def acquire_lock(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+        key = (integration_id, action_id, source_id)
+        if key in locks:
+            return None
+        locks[key] = "token"
+        return "token"
+
+    async def release_lock(integration_id, action_id, token, source_id="no-source"):
+        locks.pop((integration_id, action_id, source_id), None)
+
+    state.locks = locks
     state.get_set_members = AsyncMock(side_effect=get_set_members)
     state.add_to_set = AsyncMock(side_effect=add_to_set)
+    state.acquire_lock = AsyncMock(side_effect=acquire_lock)
+    state.extend_lock = AsyncMock(return_value=True)
+    state.release_lock = AsyncMock(side_effect=release_lock)
     state.get_reset_generation = AsyncMock(return_value=0)
     mocker.patch("app.actions.handlers.state_manager", state)
     return state
@@ -97,6 +115,87 @@ async def test_a_failure_to_record_a_sent_batch_does_not_fail_the_send(state, gu
     result = await send_alerts_once([event(1)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1")
 
     assert result == {"sent": 1, "already_sent": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_send_already_in_progress_is_retried_not_repeated(state, gundi):
+    state.locks[(INTEGRATION_ID, SEND_LOCKS, "chunk-1")] = "another-run"
+
+    with pytest.raises(AlertsBeingSent):
+        await send_alerts_once([event(1)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True)
+
+    gundi.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_poll_finding_a_send_in_progress_reports_it_and_sends_nothing(state, gundi):
+    state.locks[(INTEGRATION_ID, SEND_LOCKS, "job.job-1")] = "another-run"
+
+    result = await send_alerts_once([event(1)], INTEGRATION_ID, "pull_events", sent_marker="job.job-1")
+
+    assert result["sent"] == 0
+    assert "already being sent" in result["error"]
+    gundi.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_send_lock_is_released_after_a_send_and_after_a_failure(state, gundi):
+    await send_alerts_once([event(1)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True)
+    assert state.locks == {}
+
+    gundi.side_effect = GundiAPIError(503, "unavailable")
+    with pytest.raises(GundiAPIError):
+        await send_alerts_once([event(2)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True)
+    assert state.locks == {}
+
+
+@pytest.mark.asyncio
+async def test_a_lapsed_send_lock_stops_the_send(state, gundi):
+    state.extend_lock = AsyncMock(return_value=False)
+    alerts = [event(n) for n in range(1, 4)]
+
+    with pytest.raises(AlertsBeingSent):
+        await send_alerts_once(alerts, INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True)
+
+    assert gundi.await_count == 1  # only the first batch, sent before the lock needed extending
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_batch_does_not_drop_the_batches_after_it(state, gundi):
+    alerts = [event(n) for n in range(1, 6)]
+    gundi.side_effect = [{"ok": True}, GundiAPIError(400, "event rejected"), {"ok": True}]
+
+    result = await send_alerts_once(alerts, INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True)
+
+    assert gundi.await_count == 3
+    assert result["sent"] == 3
+    assert "event rejected" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_poll_stops_at_the_first_failed_batch(state, gundi):
+    alerts = [event(n) for n in range(1, 6)]
+    gundi.side_effect = [{"ok": True}, GundiAPIError(400, "event rejected"), {"ok": True}]
+
+    result = await send_alerts_once(alerts, INTEGRATION_ID, "pull_events", sent_marker="job.job-1")
+
+    assert gundi.await_count == 2
+    assert result["sent"] == 2
+    assert "event rejected" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_the_rest_is_not_sent_once_the_area_is_no_longer_current(state, gundi):
+    alerts = [event(n) for n in range(1, 6)]
+    current = AsyncMock(side_effect=[True, False])
+
+    result = await send_alerts_once(
+        alerts, INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True, still_current=current,
+    )
+
+    assert gundi.await_count == 1
+    assert result["sent"] == 2
+    assert result["skipped"] == "stale_area"
 
 
 @pytest.fixture
