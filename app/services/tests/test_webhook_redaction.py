@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import AsyncMock
 
 import pydantic
@@ -86,3 +87,46 @@ async def test_webhook_failure_event_redacts_secrets_in_the_error_text(mocker, i
     event = published.call_args.kwargs["event"]
     assert "provider.example" in event.payload.error
     assert "url-secret" not in event.json()
+
+
+@pytest.mark.parametrize("failure", ["payload", "handler"])
+@pytest.mark.asyncio
+async def test_webhook_failure_logs_mask_credentials_in_the_traceback(
+        mocker, caplog, integration_v2_with_webhook, failure,
+):
+    secret_url = "https://source.example/api?api_key=topsecret-key"
+
+    class Payload(pydantic.BaseModel):
+        value: int
+
+        @pydantic.validator("value", allow_reuse=True)
+        def reject(cls, value):
+            if failure != "payload":
+                return value
+            try:
+                raise ConnectionError(f"lookup failed for {secret_url}")
+            except ConnectionError as cause:
+                raise ValueError(f"bad value from {secret_url}") from cause
+
+    async def handler(**kwargs):
+        try:
+            raise ConnectionError(f"GET {secret_url} failed")
+        except ConnectionError as cause:
+            raise RuntimeError(f"handler failed calling {secret_url}") from cause
+
+    mocker.patch.object(webhooks, "get_integration", AsyncMock(return_value=integration_v2_with_webhook))
+    mocker.patch.object(webhooks, "publish_event", AsyncMock())
+    mocker.patch.object(webhooks, "get_webhook_handler", return_value=(handler, Payload, None))
+    request = mocker.Mock()
+    request.json = AsyncMock(return_value={"value": 1})
+
+    with caplog.at_level(logging.DEBUG, logger=webhooks.logger.name):
+        await webhooks.process_webhook(request)
+
+    assert caplog.records, "the failure should be logged"
+    logged = "\n".join(
+        record.getMessage() + "".join(logging.Formatter().formatException(record.exc_info) if record.exc_info else "")
+        for record in caplog.records
+    )
+    assert "topsecret-key" not in logged
+    assert "Traceback" in logged
