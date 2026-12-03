@@ -273,9 +273,16 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
 
 
 def generate_date_pairs(lower_date, upper_date, interval=10):
-    while upper_date > lower_date:
-        yield max(lower_date, upper_date - timedelta(days=interval)), upper_date
-        upper_date -= timedelta(days=interval)
+    """
+    Split [lower_date, upper_date] into chunks of at most `interval` days, newest first.
+
+    GNW queries are inclusive on both ends (`alert__date >= lower AND <= upper`), so
+    each chunk ends the day before the next newer one starts: no day is queried twice.
+    """
+    while upper_date >= lower_date:
+        chunk_lower = max(lower_date, upper_date - timedelta(days=interval - 1))
+        yield chunk_lower, upper_date
+        upper_date = chunk_lower - timedelta(days=1)
 
 
 async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_config: GetFireAlertsDatasetAndGeostoresConfig):
@@ -806,7 +813,7 @@ async def _sample_feed(integration_id, dataapi, *, dataset, days, end_date, chun
             query((lower, upper))
             for lower, upper in generate_date_pairs(end_date - timedelta(days=days), end_date, interval=chunk_days)
         ))
-        # Chunks are inclusive on both ends, so boundary-day alerts come back twice.
+        # Chunks don't share a day; dedupe anyway so a repeated record is counted once.
         alerts = unique_alerts([a for chunk in chunks for a in chunk], confidence_of=confidence_of)
         feed.update(summarize_by_confidence(
             alerts,
