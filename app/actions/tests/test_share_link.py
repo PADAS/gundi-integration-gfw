@@ -6,7 +6,7 @@ import pytest
 from gundi_core.schemas.v2 import Integration, LogLevel
 
 from app.actions.configurations import CheckShareLinkConfig, PullEventsConfig
-from app.actions.gfwclient import AOIData, GFWClientException, ShareLinkNotAnAreaError
+from app.actions.gfwclient import AOIData, DataAPIAuthException, GFWClientException, ShareLinkNotAnAreaError
 from app.actions.handlers import SHARE_LINK_STATE, action_check_share_link, action_pull_events
 from app.actions.share_link import check_share_link, describe_link
 
@@ -135,6 +135,23 @@ async def test_a_server_error_reading_the_area_is_raised_not_blamed_on_the_link(
         await check_share_link(api, LINK_A)
 
 
+def test_a_malformed_address_is_described_not_raised():
+    assert describe_link("https://[::1") == "an address that isn't a valid link"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_sign_in_is_raised_not_blamed_on_the_link():
+    api = dataapi_for({})
+    api.aoi_from_url = AsyncMock(return_value="aoi-a")
+    request = httpx.Request("POST", "https://api.example/auth/token")
+    error = DataAPIAuthException("sign-in refused")
+    error.response = httpx.Response(401, request=request)
+    api.get_aoi = AsyncMock(side_effect=error)
+
+    with pytest.raises(DataAPIAuthException):
+        await check_share_link(api, LINK_A)
+
+
 # --- pull_events when the share link changes --------------------------------
 
 @pytest.fixture
@@ -210,7 +227,7 @@ async def test_a_link_to_another_area_replaces_the_saved_area(mocker, gfw_integr
 
     reset.assert_awaited_once_with(INTEGRATION_ID)
     assert state.set_aoi_data.await_args.args[1]["id"] == "aoi-b"
-    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": LINK_B}
+    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": LINK_B, "aoi_id": "aoi-b"}
     titles = [c.kwargs["title"] for c in activity_log.await_args_list]
     assert any("Reserve B" in t for t in titles)
 
@@ -225,7 +242,19 @@ async def test_a_new_link_to_the_same_area_keeps_its_progress(mocker, gfw_integr
     await action_pull_events(integration=gfw_integration, action_config=PullEventsConfig(gfw_share_link_url=same_area_link))
 
     reset.assert_not_called()
-    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": same_area_link}
+    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": same_area_link, "aoi_id": "aoi-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_link_to_another_area_after_the_cache_expired_still_replaces_the_saved_area(
+    mocker, gfw_integration, state, reset, activity_log,
+):
+    use_dataapi(mocker, dataapi_for({LINK_B: aoi("aoi-b", "Reserve B", "geo-b")}))
+    state.saved[("pull_events", SHARE_LINK_STATE)] = {"url": LINK_A, "aoi_id": "aoi-a"}
+
+    await action_pull_events(integration=gfw_integration, action_config=PullEventsConfig(gfw_share_link_url=LINK_B))
+
+    reset.assert_awaited_once_with(INTEGRATION_ID)
 
 
 @pytest.mark.asyncio
@@ -237,7 +266,7 @@ async def test_a_cached_area_without_a_recorded_link_is_checked_once(mocker, gfw
     await action_pull_events(integration=gfw_integration, action_config=PullEventsConfig(gfw_share_link_url=LINK_B))
 
     reset.assert_awaited_once()
-    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": LINK_B}
+    assert state.saved[("pull_events", SHARE_LINK_STATE)] == {"url": LINK_B, "aoi_id": "aoi-b"}
 
 
 @pytest.mark.asyncio
@@ -316,3 +345,4 @@ async def test_pull_events_gives_both_fan_outs_the_same_query_window(mocker, gfw
     assert len(configs) == 2
     assert configs[0].window_end is not None
     assert configs[0].window_end == configs[1].window_end
+    assert configs[0].run_id and configs[0].run_id == configs[1].run_id

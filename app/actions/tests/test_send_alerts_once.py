@@ -109,12 +109,17 @@ async def test_the_same_alert_twice_in_one_send_goes_out_once(state, gundi):
 
 
 @pytest.mark.asyncio
-async def test_a_failure_to_record_a_sent_batch_does_not_fail_the_send(state, gundi):
+async def test_a_batch_that_cannot_be_recorded_stops_the_send_without_a_retry(state, gundi):
     state.add_to_set = AsyncMock(side_effect=RuntimeError("redis down"))
+    # A later batch failing would retry the run and resend the unrecorded one.
+    gundi.side_effect = [{"ok": True}, GundiAPIError(503, "unavailable")]
 
-    result = await send_alerts_once([event(1)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1")
+    result = await send_alerts_once(
+        [event(n) for n in range(1, 6)], INTEGRATION_ID, "pull_events", sent_marker="chunk-1", raise_transient=True,
+    )
 
-    assert result == {"sent": 1, "already_sent": 0}
+    assert result == {"sent": 2, "already_sent": 0, "not_sent": 3}
+    assert gundi.await_count == 1
 
 
 @pytest.mark.asyncio

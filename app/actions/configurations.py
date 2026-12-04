@@ -321,6 +321,8 @@ class GetFireAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     aoi_data: AOIData
     # End of the query window pull_events chose; commands queued before it existed use the next midnight.
     window_end: Optional[datetime] = None
+    # Set once per pull_events run: a redelivered command keeps the dataset version its first try used.
+    run_id: Optional[str] = None
 
 
 class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
@@ -331,6 +333,8 @@ class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     aoi_data: AOIData
     # End of the query window pull_events chose; commands queued before it existed use the next midnight.
     window_end: Optional[datetime] = None
+    # Set once per pull_events run: a redelivered command keeps the dataset version its first try used.
+    run_id: Optional[str] = None
 
 
 class GetNasaVIIRSFireAlertsForGeostoreID(InternalActionConfiguration):

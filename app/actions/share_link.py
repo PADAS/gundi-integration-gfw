@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 import pydantic
 
-from app.actions.gfwclient import AOIData, GFWClientException
+from app.actions.gfwclient import AOIData, DataAPIAuthException, GFWClientException
 
 logger = logging.getLogger(__name__)
 
@@ -34,8 +34,11 @@ class ShareLinkCheck(pydantic.BaseModel):
 
 def describe_link(url: str) -> str:
     """What a link that isn't a saved-area link most likely opens, for the message."""
-    parts = urlsplit(str(url))
-    host = (parts.hostname or "").lower()
+    try:
+        parts = urlsplit(str(url))
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return "an address that isn't a valid link"
     path = parts.path.lower()
     if not any(host == name or host.endswith("." + name) for name in ("globalforestwatch.org", "globalnaturewatch.org")):
         return "a page outside Global Nature Watch"
@@ -79,6 +82,9 @@ async def check_share_link(dataapi, url) -> ShareLinkCheck:
 
     try:
         aoi_data = await dataapi.get_aoi(aoi_id=aoi_id)
+    except DataAPIAuthException:
+        # The integration's sign-in was refused: not a problem with the link.
+        raise
     except Exception as e:
         status = getattr(getattr(e, "response", None), "status_code", None)
         if status in (401, 403, 404) or isinstance(e, GFWClientException):

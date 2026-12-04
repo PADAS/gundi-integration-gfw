@@ -4,6 +4,7 @@ import httpx
 import json
 import logging
 import random
+import uuid
 import app.settings
 
 from app.actions.gfwclient import DataAPI, DatasetStatus, \
@@ -187,7 +188,8 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
     share_link = str(action_config.gfw_share_link_url)
     pull_action_id = action_pull_events.__name__.replace("action_", "")
     cached_data = await state_manager.get_aoi_data(integration_id)
-    saved_link = (await state_manager.get_state(integration_id, pull_action_id, SHARE_LINK_STATE) or {}).get("url")
+    saved_link_state = await state_manager.get_state(integration_id, pull_action_id, SHARE_LINK_STATE) or {}
+    saved_link = saved_link_state.get("url")
     if cached_data and saved_link == share_link:
         aoi_data = AOIData.parse_obj(cached_data)
         logger.info(f"Using cached AOI data for integration {integration.id}")
@@ -219,7 +221,9 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
             result["message"] = msg
             return result
         aoi_data = check.aoi_data
-        previous_aoi_id = AOIData.parse_obj(cached_data).id if cached_data else None
+        # The area id saved with the link outlives the cached area, so a link
+        # changed after the cache expired still resets the old area's progress.
+        previous_aoi_id = (AOIData.parse_obj(cached_data).id if cached_data else None) or saved_link_state.get("aoi_id")
         if previous_aoi_id and previous_aoi_id != aoi_data.id:
             reset = await reset_saved_area(integration_id)
             msg = (
@@ -236,7 +240,7 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
             )
         # Cache the AOI data for future use
         await state_manager.set_aoi_data(integration_id, aoi_data.dict())
-        await state_manager.set_state(integration_id, pull_action_id, {"url": share_link}, source_id=SHARE_LINK_STATE)
+        await state_manager.set_state(integration_id, pull_action_id, {"url": share_link, "aoi_id": aoi_data.id}, source_id=SHARE_LINK_STATE)
         logger.info(f"Fetched and cached AOI data for integration {integration.id}")
 
     # Some AOIs do not have an associated Geostore so we short-circuit here and report in the logs.
@@ -266,6 +270,7 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
     # One query window per run, carried in each command so a redelivered fan-out
     # queries the same days even after midnight.
     window_end = _next_midnight()
+    run_id = uuid.uuid4().hex
     triggered_actions = []
     skipped_actions = []
     
@@ -281,6 +286,7 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
                 aoi_data=aoi_data,
                 reset_generation=reset_generation,
                 window_end=window_end,
+                run_id=run_id,
             )
             await trigger_action(integration.id, action_get_nasa_viirs_fire_alerts.__name__.replace("action_", ""), config=fire_config)
             triggered_actions.append("fire_alerts")
@@ -300,6 +306,7 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
                 aoi_data=aoi_data,
                 reset_generation=reset_generation,
                 window_end=window_end,
+                run_id=run_id,
             )
             await trigger_action(integration.id, integrated_action_id, config=integrated_config)
             triggered_actions.append("integrated_alerts (polling jobs)")
@@ -313,6 +320,7 @@ async def action_pull_events(integration: Integration, action_config: PullEvents
                 aoi_data=aoi_data,
                 reset_generation=reset_generation,
                 window_end=window_end,
+                run_id=run_id,
             )
             await trigger_action(integration.id, integrated_action_id, config=integrated_config)
             triggered_actions.append("integrated_alerts")
@@ -403,6 +411,31 @@ async def _claim(integration_id: str, kind: str, marker: str, *, force_fetch: bo
     return CLAIM_DONE if current == CLAIM_DONE else CLAIM_IN_PROGRESS
 
 
+RUN_DATASETS = "dataset_for_run"
+
+
+async def _dataset_for_run(integration_id: str, run_id, metadata):
+    """
+    The dataset version the first try of this pull_events run used. A
+    redelivered command builds the same claims with it even after the dataset
+    updated, so work that already went out isn't started again; the next
+    scheduled run picks up the update.
+    """
+    if not run_id:
+        return metadata
+    source_id = f"{metadata.dataset}.{run_id}"
+    try:
+        if await state_manager.set_if_absent(
+            integration_id, RUN_DATASETS, ttl_seconds=DONE_TTL_SECONDS, source_id=source_id, value=metadata.json(),
+        ):
+            return metadata
+        pinned = await state_manager.get_value(integration_id, RUN_DATASETS, source_id=source_id)
+        return type(metadata).parse_raw(pinned) if pinned else metadata
+    except Exception:
+        logger.exception(f"Could not read the dataset version for run {run_id} of integration {integration_id}")
+        return metadata
+
+
 async def _keep_claim(integration_id: str, kind: str, marker: str, *, force_fetch: bool):
     """The work started: mark the claim done and keep it until the next dataset update."""
     try:
@@ -443,7 +476,9 @@ async def send_alerts_once(transformed_data, integration_id: str, action_id: str
     returns False (the saved area was cleared or replaced), the rest isn't sent
     and the result carries "skipped": "stale_area".
 
-    Returns {"sent", "already_sent"}, plus "error" when a batch was rejected.
+    Returns {"sent", "already_sent"}, plus "error" when a batch was rejected,
+    and "not_sent" when a batch Gundi accepted couldn't be recorded: the send
+    stops there, since retrying it would send that batch twice.
     With `raise_transient` (a sub-action PubSub can redeliver), a transient
     Gundi failure or a send already in progress raises so the run is retried,
     and a rejected batch doesn't stop the batches after it. Without it (a
@@ -512,9 +547,17 @@ async def _send_alerts_locked(transformed_data, integration_id: str, action_id: 
                 integration_id, SENT_ALERTS, batch, ttl_seconds=SENT_ALERTS_TTL_SECONDS, source_id=sent_marker,
             )
         except Exception:
-            # Gundi has the batch. Failing the run now would resend it, so log:
-            # only a later retry of this same send would repeat it.
-            logger.exception(f"Could not record {len(batch)} sent alerts for integration {integration_id}")
+            # Gundi has the batch but there's no record of it. Stop here and
+            # report it outside "error", so nothing retries the send: a retry, or
+            # a later batch failing and retrying the run, would send it again.
+            result["sent"] += len(batch)
+            result["not_sent"] = len(keys) - i - len(batch)
+            logger.exception(
+                f"Could not record {len(batch)} alerts Gundi accepted for integration {integration_id}, "
+                f"so the other {result['not_sent']} weren't sent",
+                extra={"needs_attention": True, "integration_id": integration_id, "sent_marker": sent_marker},
+            )
+            break
         result["sent"] += len(batch)
     if errors:
         result["error"] = "; ".join(errors)
@@ -556,7 +599,10 @@ async def action_get_nasa_viirs_fire_alerts(integration: Integration, action_con
     end_date = action_config.window_end or _next_midnight()
     start_date = end_date - timedelta(days=action_config.pull_events_config.fire_lookback_days)
 
-    fire_dataset_metadata = await dataapi.get_dataset_metadata(DATASET_NASA_VIIRS_FIRE_ALERTS)
+    fire_dataset_metadata = await _dataset_for_run(
+        str(integration.id), action_config.run_id,
+        await dataapi.get_dataset_metadata(DATASET_NASA_VIIRS_FIRE_ALERTS),
+    )
     fire_dataset_status = await state_manager.get_state(
         str(integration.id),
         "pull_events",
@@ -871,7 +917,10 @@ async def action_get_gfw_integrated_alerts(integration: Integration, action_conf
     end_date = action_config.window_end or _next_midnight()
     start_date = end_date - timedelta(days=action_config.pull_events_config.integrated_alerts_lookback_days)
 
-    integrated_dataset_metadata = await dataapi.get_dataset_metadata(DATASET_GFW_INTEGRATED_ALERTS)
+    integrated_dataset_metadata = await _dataset_for_run(
+        str(integration.id), action_config.run_id,
+        await dataapi.get_dataset_metadata(DATASET_GFW_INTEGRATED_ALERTS),
+    )
     integrated_dataset_status = await state_manager.get_state(
         str(integration.id),
         "pull_events",

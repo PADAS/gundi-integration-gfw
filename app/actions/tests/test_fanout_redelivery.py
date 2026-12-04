@@ -59,21 +59,23 @@ def gfw_integration(integration_v2_as_dict):
     return Integration.parse_obj(data)
 
 
-def fire_config(window_end=None, **pull_overrides):
+def fire_config(window_end=None, run_id=None, **pull_overrides):
     return GetFireAlertsDatasetAndGeostoresConfig(
         integration_id=INTEGRATION_ID,
         pull_events_config=PullEventsConfig(gfw_share_link_url=SHARE_LINK, fire_lookback_days=10, **pull_overrides),
         aoi_data=_aoi(),
         window_end=window_end,
+        run_id=run_id,
     )
 
 
-def integrated_config(window_end=None, **pull_overrides):
+def integrated_config(window_end=None, run_id=None, **pull_overrides):
     return GetIntegratedAlertsDatasetAndGeostoresConfig(
         integration_id=INTEGRATION_ID,
         pull_events_config=PullEventsConfig(gfw_share_link_url=SHARE_LINK, **pull_overrides),
         aoi_data=_aoi(),
         window_end=window_end,
+        run_id=run_id,
     )
 
 
@@ -372,3 +374,44 @@ async def test_a_redelivered_integrated_fanout_queries_the_window_it_was_sent_wi
 
     _, end = dataapi.query_batch_gfw_integrated_alerts.await_args.kwargs["date_range"]
     assert end == window_end
+
+
+def _updated_a_day_later(dataset):
+    return _metadata(dataset).copy(update={"updated_on": _metadata(dataset).updated_on.replace(day=4)})
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_fire_fanout_keeps_its_dataset_version_after_an_update(gfw_integration, state, dataapi, trigger):
+    # Run 1 triggers both chunks, then fails saving the dataset status; the dataset updates before PubSub redelivers.
+    state.set_state = AsyncMock(side_effect=[RedisError("down"), None])
+    with pytest.raises(RedisError):
+        await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(run_id="run-1"))
+    dataapi.get_dataset_metadata = AsyncMock(side_effect=_updated_a_day_later)
+
+    result = await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(run_id="run-1"))
+
+    assert trigger.await_count == 2  # nothing sent again
+    assert result["fire_alerts_actions_already_sent"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_new_run_uses_the_updated_dataset_version(gfw_integration, state, dataapi, trigger):
+    await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(run_id="run-1"))
+    dataapi.get_dataset_metadata = AsyncMock(side_effect=_updated_a_day_later)
+
+    result = await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(run_id="run-2"))
+
+    assert result["fire_alerts_actions_triggered"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_integrated_fanout_keeps_its_dataset_version_after_an_update(gfw_integration, state, dataapi):
+    state.set_state = AsyncMock(side_effect=[RedisError("down"), None])
+    with pytest.raises(RedisError):
+        await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config(run_id="run-1"))
+    dataapi.get_dataset_metadata = AsyncMock(side_effect=_updated_a_day_later)
+
+    result = await action_get_gfw_integrated_alerts(integration=gfw_integration, action_config=integrated_config(run_id="run-1"))
+
+    assert dataapi.query_batch_gfw_integrated_alerts.await_count == 1
+    assert result["batch_jobs_already_created"] == 1
