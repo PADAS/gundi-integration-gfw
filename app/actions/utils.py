@@ -172,8 +172,8 @@ def unique_alerts(alerts, *, confidence_of):
     """
     Drop duplicate alerts, keeping first occurrence and order.
 
-    Date-chunked queries are inclusive on both ends, so an alert dated on a
-    chunk boundary is returned by both neighbouring chunks.
+    A key is (lat, lon, date, confidence): the same alert returned twice (by
+    overlapping queries, or repeated in a response) is counted once.
     """
     seen = set()
     result = []

@@ -5,7 +5,7 @@ from app import settings
 from datetime import datetime
 from typing import Optional
 
-from app.actions.core import PullActionConfiguration, AuthActionConfiguration, ExecutableActionMixin, InternalActionConfiguration, GenericActionConfiguration
+from app.actions.core import PullActionConfiguration, AuthActionConfiguration, ExecutableActionMixin, InternalActionConfiguration, GenericActionConfiguration, ReferenceActionConfiguration
 from app.actions.gfwclient import AOIData, DatasetResponseItem, IntegratedAlertsConfidenceEnum, IntegratedAlertsConfidenceEnumOrder, \
     NasaViirsFireAlertConfidenceEnum, NasaViirsFireAlertConfidenceEnumOrder
 from app.services.errors import ConfigurationNotFound, ConfigurationValidationError, IntegrationConfigurationError
@@ -153,7 +153,10 @@ class PullEventsConfig(PullActionConfiguration):
     gfw_share_link_url: pydantic.HttpUrl = pydantic.Field(
         ...,
         title="Global Nature Watch AOI Share Link",
-        description="AOI share link from your Global Nature Watch dashboard."
+        description=(
+            "Share link of an area saved under My Areas in Global Nature Watch. "
+            "Country dashboards, map views and shapes drawn on the map don't work."
+        )
     )
     include_fire_alerts: bool = pydantic.Field(
         True,
@@ -316,6 +319,10 @@ class GetFireAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     reset_generation: int = 0
     pull_events_config: PullEventsConfig
     aoi_data: AOIData
+    # End of the query window pull_events chose; commands queued before it existed use the next midnight.
+    window_end: Optional[datetime] = None
+    # Set once per pull_events run: a redelivered command keeps the dataset version its first try used.
+    run_id: Optional[str] = None
 
 
 class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
@@ -324,6 +331,10 @@ class GetIntegratedAlertsDatasetAndGeostoresConfig(InternalActionConfiguration):
     reset_generation: int = 0
     pull_events_config: PullEventsConfig
     aoi_data: AOIData
+    # End of the query window pull_events chose; commands queued before it existed use the next midnight.
+    window_end: Optional[datetime] = None
+    # Set once per pull_events run: a redelivered command keeps the dataset version its first try used.
+    run_id: Optional[str] = None
 
 
 class GetNasaVIIRSFireAlertsForGeostoreID(InternalActionConfiguration):
@@ -372,6 +383,18 @@ class ClearCacheConfig(GenericActionConfiguration, ExecutableActionMixin):
     Forget the area of interest saved for this connection, so the next run reads it
     again from the current share link and account.
     """
+
+
+class CheckShareLinkConfig(ReferenceActionConfiguration):
+    """
+    Check that a share link points to a saved area this integration can watch.
+    Stateless, so the portal can run it on a route that isn't saved yet.
+    """
+    gfw_share_link_url: Optional[str] = pydantic.Field(
+        None,
+        title="Share link to check",
+        description="Leave empty to check the share link saved on the route."
+    )
 
 
 def get_pull_events_config(integration) -> PullEventsConfig:
