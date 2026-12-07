@@ -424,16 +424,14 @@ async def _dataset_for_run(integration_id: str, run_id, metadata):
     if not run_id:
         return metadata
     source_id = f"{metadata.dataset}.{run_id}"
-    try:
-        if await state_manager.set_if_absent(
-            integration_id, RUN_DATASETS, ttl_seconds=DONE_TTL_SECONDS, source_id=source_id, value=metadata.json(),
-        ):
-            return metadata
-        pinned = await state_manager.get_value(integration_id, RUN_DATASETS, source_id=source_id)
-        return type(metadata).parse_raw(pinned) if pinned else metadata
-    except Exception:
-        logger.exception(f"Could not read the dataset version for run {run_id} of integration {integration_id}")
+    # A Redis failure here raises, so the run is retried rather than claiming
+    # work under a dataset version its first try may not have used.
+    if await state_manager.set_if_absent(
+        integration_id, RUN_DATASETS, ttl_seconds=DONE_TTL_SECONDS, source_id=source_id, value=metadata.json(),
+    ):
         return metadata
+    pinned = await state_manager.get_value(integration_id, RUN_DATASETS, source_id=source_id)
+    return type(metadata).parse_raw(pinned) if pinned else metadata
 
 
 async def _keep_claim(integration_id: str, kind: str, marker: str, *, force_fetch: bool):

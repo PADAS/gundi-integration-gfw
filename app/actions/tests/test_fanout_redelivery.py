@@ -415,3 +415,13 @@ async def test_a_redelivered_integrated_fanout_keeps_its_dataset_version_after_a
 
     assert dataapi.query_batch_gfw_integrated_alerts.await_count == 1
     assert result["batch_jobs_already_created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_fire_fanout_that_cannot_pin_its_dataset_version_triggers_nothing(gfw_integration, state, dataapi, trigger):
+    state.set_if_absent = AsyncMock(side_effect=RedisError("down"))
+
+    with pytest.raises(RedisError):
+        await action_get_nasa_viirs_fire_alerts(integration=gfw_integration, action_config=fire_config(run_id="run-1"))
+
+    trigger.assert_not_awaited()
