@@ -304,3 +304,9 @@ async def test_sample_data_publishes_only_the_start_event_itself(gfw_integration
     assert mock_publish_event.await_count == 1
     event = mock_publish_event.call_args.kwargs["event"]
     assert type(event).__name__ == "IntegrationActionStarted"
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Near real-time fire and disturbance alerts from satellite imagery."
