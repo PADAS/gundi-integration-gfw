@@ -8,7 +8,7 @@ import re
 import backoff
 from enum import Enum
 from types import SimpleNamespace
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs
 
 import httpx
 from pydantic import HttpUrl
@@ -130,6 +130,40 @@ class DataAPIQueryException(Exception):
 
 class GFWClientException(Exception):
     pass
+
+
+class ShareLinkNotAnAreaError(GFWClientException):
+    """A share link that doesn't lead to a saved area. `resolved_url` is the
+    last address followed, so a message can say what the link opens."""
+
+    def __init__(self, message: str, resolved_url: Optional[str] = None):
+        super().__init__(message)
+        self.resolved_url = resolved_url
+
+
+# Hosts a share link may point to or redirect through. Anything else is refused
+# before a request is made, so a link can't make the runner call other hosts.
+SHARE_LINK_HOSTS = ("globalforestwatch.org", "globalnaturewatch.org", "gfw.global")
+SHARE_LINK_MAX_REDIRECTS = 5
+_AOI_PATH = re.compile(r"/aoi/([^/?#]+)")
+
+
+def is_share_link_host(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url))
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return any(host == name or host.endswith("." + name) for name in SHARE_LINK_HOSTS)
+
+
+def _aoi_id_in(url: str) -> Optional[str]:
+    if not is_share_link_host(url):
+        return None
+    match = _AOI_PATH.search(urlparse(str(url)).path)
+    return match[1] if match else None
 
 
 class DownloadLinkExpiredException(Exception):
@@ -929,20 +963,52 @@ class DataAPI:
     async def aoi_from_url(self, url) -> str:
         """
         Extracts the AOI ID from a GFW share link URL.
+
+        Only Global Nature Watch hosts are requested, and redirects are followed
+        one at a time so each one is checked before it is requested.
         """
+        url = str(url)
+        if aoi_id := _aoi_id_in(url):
+            return aoi_id
 
-        URL_PATTERN = r".*(?:globalforestwatch|globalnaturewatch)\.org.*aoi/([^/]+).*"
-        if matches := re.match(URL_PATTERN, url):
-            return matches[1]
+        current = url
+        for _ in range(SHARE_LINK_MAX_REDIRECTS + 1):
+            if not is_share_link_host(current):
+                logger.error("Share link leads outside Global Nature Watch: %s (at: %s)", url, current)
+                raise ShareLinkNotAnAreaError(
+                    f"Share link '{url}' leads outside Global Nature Watch", resolved_url=current,
+                )
+            await self._check_public_address(current)
+            async with httpx.AsyncClient(timeout=DEFAULT_REQUEST_TIMEOUT) as client:
+                head = await client.head(current, follow_redirects=False)
+            location = head.headers.get("location")
+            if not head.is_redirect or not location:
+                break
+            current = urljoin(current, location)
+            if aoi_id := _aoi_id_in(current):
+                return aoi_id
+        else:
+            raise ShareLinkNotAnAreaError(f"Share link '{url}' redirects too many times", resolved_url=current)
 
-        async with httpx.AsyncClient(timeout=DEFAULT_REQUEST_TIMEOUT) as client:
-            head = await client.head(url, follow_redirects=True)
+        logger.error("Unable to parse AOI from URL: %s (resolved to: %s)", url, current)
+        raise ShareLinkNotAnAreaError(
+            f"Unable to parse AOI from URL: '{url}' (resolved to: '{current}')", resolved_url=current,
+        )
 
-        if matches := re.match(URL_PATTERN, str(head.url)):
-            return matches[1]
-
-        logger.error("Unable to parse AOI from URL: %s (resolved to: %s)", url, head.url)
-        raise GFWClientException(f"Unable to parse AOI from URL: '{url}' (resolved to: '{head.url}')")
+    @staticmethod
+    async def _check_public_address(url: str):
+        """Refuse a Global Nature Watch host name that resolves to a private address."""
+        # Imported here: the client stays importable without the runner's services.
+        from app.services.url_policy import validate_outbound_url
+        parsed = urlparse(url)
+        try:
+            # The policy only accepts https; the address check is the same for http.
+            await validate_outbound_url(parsed._replace(scheme="https").geturl(), what="share link")
+        except ValueError as e:
+            if "private or reserved" in str(e):
+                raise ShareLinkNotAnAreaError(str(e), resolved_url=url) from None
+            # The name didn't resolve in time: a connection problem, not the link's.
+            raise httpx.ConnectError(str(e)) from None
 
 
     @backoff.on_exception(backoff.constant, httpx.HTTPError, max_tries=3, interval=10)

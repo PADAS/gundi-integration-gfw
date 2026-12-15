@@ -246,9 +246,8 @@ async def test_sample_data_can_run_without_redis_state(gfw_integration, mock_dat
 
 
 @pytest.mark.asyncio
-async def test_sample_data_counts_a_boundary_day_alert_once_across_chunks(gfw_integration, mock_dataapi, mock_state, mock_activity_log):
-    # Date chunks are inclusive on both ends, so an alert on the shared boundary
-    # day comes back from both chunks. It must be counted once.
+async def test_sample_data_counts_a_repeated_alert_once_across_chunks(gfw_integration, mock_dataapi, mock_state, mock_activity_log):
+    # The same alert returned by two chunks must be counted once.
     async def sample_alerts(*, dataset, **kwargs):
         return [make_integrated("highest")] if dataset == DATASET_GFW_INTEGRATED_ALERTS else []
     mock_dataapi.sample_alerts = AsyncMock(side_effect=sample_alerts)

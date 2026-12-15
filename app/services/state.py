@@ -1,5 +1,6 @@
 import json
 import logging
+import uuid
 import stamina
 import redis.asyncio as redis
 from datetime import timedelta
@@ -50,7 +51,8 @@ class IntegrationStateManager:
                 )
 
     async def set_if_absent(
-        self, integration_id: str, action_id: str, *, ttl_seconds: int, source_id: str = "no-source"
+        self, integration_id: str, action_id: str, *, ttl_seconds: int, source_id: str = "no-source",
+        value: str = "1",
     ) -> bool:
         """Atomically set a key only if it does not already exist, with a TTL.
 
@@ -67,11 +69,79 @@ class IntegrationStateManager:
             with attempt:
                 was_set = await self.db_client.set(
                     f"integration_state.{integration_id}.{action_id}.{source_id}",
-                    "1",
+                    value,
                     ex=ttl_seconds,
                     nx=True,
                 )
         return bool(was_set)
+
+    async def set_value(
+        self, integration_id: str, action_id: str, value: str, *, ttl_seconds: int, source_id: str = "no-source"
+    ):
+        """Set a plain string value with a TTL, replacing what was there."""
+        if _skip_on_ephemeral_run("set_value", integration_id, action_id):
+            return
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                await self.db_client.set(
+                    f"integration_state.{integration_id}.{action_id}.{source_id}", value, ex=ttl_seconds
+                )
+
+    async def get_value(self, integration_id: str, action_id: str, source_id: str = "no-source"):
+        """The plain string value of a key, or None when it is gone."""
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                value = await self.db_client.get(f"integration_state.{integration_id}.{action_id}.{source_id}")
+        return value.decode() if isinstance(value, bytes) else value
+
+    # A lock only its owner can extend or release: the value is a random token
+    # and both checks compare it inside Redis, so a run whose lock lapsed can't
+    # release or extend the lock another run took since.
+    _EXTEND_IF_OWNER = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] then "
+        "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+    )
+    _RELEASE_IF_OWNER = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] then "
+        "return redis.call('del', KEYS[1]) else return 0 end"
+    )
+
+    async def acquire_lock(
+        self, integration_id: str, action_id: str, *, ttl_seconds: int, source_id: str = "no-source"
+    ):
+        """Take the lock and return its token, or None when another run holds it.
+        Ephemeral runs write nothing and always get a token."""
+        token = uuid.uuid4().hex
+        if _skip_on_ephemeral_run("acquire_lock", integration_id, action_id):
+            return token
+        taken = await self.set_if_absent(
+            integration_id, action_id, ttl_seconds=ttl_seconds, source_id=source_id, value=token,
+        )
+        return token if taken else None
+
+    async def extend_lock(
+        self, integration_id: str, action_id: str, token: str, *, ttl_seconds: int, source_id: str = "no-source"
+    ) -> bool:
+        """Restart the lock's TTL. False when the lock is no longer this token's."""
+        if _skip_on_ephemeral_run("extend_lock", integration_id, action_id):
+            return True
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                extended = await self.db_client.eval(
+                    self._EXTEND_IF_OWNER, 1,
+                    f"integration_state.{integration_id}.{action_id}.{source_id}", token, ttl_seconds,
+                )
+        return bool(extended)
+
+    async def release_lock(self, integration_id: str, action_id: str, token: str, source_id: str = "no-source"):
+        """Release the lock if this token still holds it."""
+        if _skip_on_ephemeral_run("release_lock", integration_id, action_id):
+            return
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                await self.db_client.eval(
+                    self._RELEASE_IF_OWNER, 1, f"integration_state.{integration_id}.{action_id}.{source_id}", token,
+                )
 
     async def delete_state(self, integration_id: str, action_id: str, source_id: str = "no-source"):
         if _skip_on_ephemeral_run("delete_state", integration_id, action_id):
@@ -81,6 +151,27 @@ class IntegrationStateManager:
                 await self.db_client.delete(
                     f"integration_state.{integration_id}.{action_id}.{source_id}"
                 )
+
+    async def add_to_set(
+        self, integration_id: str, action_id: str, members, *, ttl_seconds: int, source_id: str = "no-source"
+    ):
+        """Add members to a Redis set and (re)start its TTL, in one transaction."""
+        members = list(members)
+        if not members or _skip_on_ephemeral_run("add_to_set", integration_id, action_id):
+            return
+        key = f"integration_state.{integration_id}.{action_id}.{source_id}"
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                pipe = self.db_client.pipeline(transaction=True)
+                pipe.sadd(key, *members)
+                pipe.expire(key, ttl_seconds)
+                await pipe.execute()
+
+    async def get_set_members(self, integration_id: str, action_id: str, source_id: str = "no-source") -> set:
+        async for attempt in stamina.retry_context(**REDIS_RETRY):
+            with attempt:
+                members = await self.db_client.smembers(f"integration_state.{integration_id}.{action_id}.{source_id}")
+        return {m.decode() if isinstance(m, bytes) else m for m in members}
 
     async def set_quiet_period(self, integration_id: str, action_id:str, quiet_period: int | timedelta):
         if _skip_on_ephemeral_run("set_quiet_period", integration_id, action_id):

@@ -4,9 +4,9 @@ import asyncio
 import pytest
 import httpx
 import respx
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from app.actions.gfwclient import DataAPI, DataAPIKeysResponse, GFWClientException
+from app.actions.gfwclient import DataAPI, DataAPIKeysResponse, GFWClientException, ShareLinkNotAnAreaError
 
 @pytest.fixture
 def fast_backoff():
@@ -351,9 +351,15 @@ async def test_aoi_from_url_parses_globalforestwatch_url_directly():
     assert aoi_id == "64020c320ec654001bada78e"
 
 
+@pytest.fixture
+def public_dns(mocker):
+    """Share link hosts resolve to a public address (no real DNS in tests)."""
+    return mocker.patch("app.services.url_policy._resolve_addresses", AsyncMock(return_value=["93.184.216.34"]))
+
+
 @pytest.mark.asyncio
 @respx.mock
-async def test_aoi_from_url_follows_redirect_to_globalnaturewatch():
+async def test_aoi_from_url_follows_redirect_to_globalnaturewatch(public_dns):
     short_url = "https://gfw.global/3Jhekkw"
     final_url = "https://globalnaturewatch.org/map/aoi/64020c320ec654001bada78e/?mainMap=eyJzaG93QW5hbHlzaXMiOnRydWV9"
     respx.head(short_url).respond(status_code=302, headers={"Location": final_url})
@@ -366,7 +372,7 @@ async def test_aoi_from_url_follows_redirect_to_globalnaturewatch():
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_aoi_from_url_raises_on_unparseable_url():
+async def test_aoi_from_url_raises_on_unparseable_url(public_dns):
     short_url = "https://gfw.global/3Jhekkw"
     final_url = "https://globalnaturewatch.org/some/other/page"
     respx.head(short_url).respond(status_code=302, headers={"Location": final_url})
@@ -377,6 +383,67 @@ async def test_aoi_from_url_raises_on_unparseable_url():
         await client.aoi_from_url(short_url)
     assert short_url in str(excinfo.value)
     assert final_url in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "http://169.254.169.254/latest/meta-data/",
+    "https://internal.example.com/aoi/abc",
+    "https://evil.example.com/?next=globalforestwatch.org/aoi/abc",
+    "https://globalforestwatch.org.evil.example.com/dashboards/aoi/abc",
+    "file:///etc/passwd",
+])
+async def test_aoi_from_url_refuses_links_outside_global_nature_watch_without_a_request(url):
+    with respx.mock(assert_all_called=False) as router:
+        client = DataAPI(username="test@example.com", password="test_password")
+        with pytest.raises(ShareLinkNotAnAreaError):
+            await client.aoi_from_url(url)
+        assert not router.calls
+
+
+@pytest.mark.asyncio
+async def test_aoi_from_url_does_not_follow_a_redirect_outside_global_nature_watch(public_dns):
+    short_url = "https://gfw.global/abc"
+    with respx.mock(assert_all_called=False) as router:
+        router.head(short_url).respond(status_code=302, headers={"Location": "http://169.254.169.254/latest/"})
+        metadata = router.head("http://169.254.169.254/latest/").respond(status_code=200)
+
+        client = DataAPI(username="test@example.com", password="test_password")
+        with pytest.raises(ShareLinkNotAnAreaError) as excinfo:
+            await client.aoi_from_url(short_url)
+
+    assert not metadata.called
+    assert excinfo.value.resolved_url == "http://169.254.169.254/latest/"
+
+
+@pytest.mark.asyncio
+async def test_aoi_from_url_refuses_a_gnw_name_that_resolves_to_a_private_address(mocker):
+    mocker.patch("app.services.url_policy._resolve_addresses", AsyncMock(return_value=["10.0.0.5"]))
+    with respx.mock(assert_all_called=False) as router:
+        client = DataAPI(username="test@example.com", password="test_password")
+        with pytest.raises(ShareLinkNotAnAreaError):
+            await client.aoi_from_url("https://gfw.global/abc")
+        assert not router.calls
+
+
+@pytest.mark.asyncio
+async def test_aoi_from_url_follows_relative_redirects_within_gnw(public_dns):
+    with respx.mock() as router:
+        router.head("https://gfw.global/abc").respond(status_code=301, headers={"Location": "/xyz"})
+        router.head("https://gfw.global/xyz").respond(
+            status_code=302, headers={"Location": "https://www.globalforestwatch.org/dashboards/aoi/aoi-9"},
+        )
+        client = DataAPI(username="test@example.com", password="test_password")
+        assert await client.aoi_from_url("https://gfw.global/abc") == "aoi-9"
+
+
+@pytest.mark.asyncio
+async def test_aoi_from_url_stops_after_too_many_redirects(public_dns):
+    with respx.mock(assert_all_called=False) as router:
+        router.head("https://gfw.global/loop").respond(status_code=302, headers={"Location": "/loop"})
+        client = DataAPI(username="test@example.com", password="test_password")
+        with pytest.raises(ShareLinkNotAnAreaError):
+            await client.aoi_from_url("https://gfw.global/loop")
 
 
 @pytest.mark.parametrize("label,expected", [

@@ -61,6 +61,7 @@ async def test_pull_events_does_not_write_the_gfw_password_to_the_log(mocker, ca
     mocker.patch("app.actions.handlers.DataAPI", return_value=MagicMock())
     state = MagicMock()
     state.get_aoi_data = AsyncMock(return_value=None)
+    state.get_state = AsyncMock(return_value={})
     mocker.patch("app.actions.handlers.state_manager", state)
     # No AOI and the share link lookup is a MagicMock (not awaitable), so the
     # action returns early with an error; the log line under test runs first.
